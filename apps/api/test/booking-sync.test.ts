@@ -1,6 +1,6 @@
-// Upcoming bookings follow their events in the calendar (booking-sync.ts), read through the real Google adapter
-// from a calendar in memory.
-import { createGoogleCalendar } from '@linedesk/calendar'
+// Upcoming bookings follow their events in the calendar (booking-sync.ts), read through the real Google and Outlook
+// adapters from a calendar in memory.
+import { createGoogleCalendar, createMicrosoftCalendar } from '@linedesk/calendar'
 import { bookings, calendar_connections } from '@linedesk/db'
 import { eq } from 'drizzle-orm'
 import { beforeEach, expect, test } from 'vitest'
@@ -142,4 +142,44 @@ test('past and cancelled bookings are not asked for', async () => {
     throw new Error('asked')
   }
   expect(await sync()).toEqual({ moved: 0, cancelled: 0, failed: 0 })
+})
+
+test('Outlook: a moved event moves its booking, a deleted one cancels it, a lost calendar changes nothing', async () => {
+  await db
+    .update(calendar_connections)
+    .set({ provider: 'microsoft' })
+    .where(eq(calendar_connections.workspace_id, ws.id))
+  const [moved, cancelled, deleted, same] = [await booked(), await booked(), await booked(), await booked()]
+  // Graph gives times without a zone and with seven decimals.
+  const at = (n: number) => ({ dateTime: hour(n).replace('Z', '0000'), timeZone: 'UTC' })
+  const outlook = new Map([
+    [moved.event.id, { start: at(24), end: at(26), isCancelled: false }],
+    [cancelled.event.id, { start: at(0), end: at(1), isCancelled: true }],
+    [same.event.id, { start: at(0), end: at(1), isCancelled: false }],
+  ])
+  const graph = (async (input: string) => {
+    const { pathname } = new URL(input)
+    if (pathname.endsWith('/me/calendars')) return json({ value: calendars.map(id => ({ id })) })
+    const id = pathname.split('/').at(-1)!
+    const event = calendars.includes('primary') && outlook.get(id)
+    return event ? json({ id, ...event }) : json({ error: { code: 'ErrorItemNotFound' } }, 404)
+  }) as typeof fetch
+  const syncOutlook = () =>
+    syncBookings({
+      calendars: {
+        oauth: () => null,
+        provider: () => createMicrosoftCalendar({ accessToken: async () => 't', fetch: graph }),
+      },
+    })
+
+  calendars = ['another']
+  expect(await syncOutlook()).toEqual({ moved: 0, cancelled: 0, failed: 0 })
+  expect(await stored(deleted.id)).toEqual(unchanged)
+
+  calendars = ['primary']
+  expect(await syncOutlook()).toEqual({ moved: 1, cancelled: 2, failed: 0 })
+  expect(await stored(moved.id)).toEqual({ status: 'rescheduled', start: hour(24), end: hour(26) })
+  expect((await stored(cancelled.id)).status).toBe('cancelled')
+  expect((await stored(deleted.id)).status).toBe('cancelled')
+  expect(await stored(same.id)).toEqual(unchanged)
 })
